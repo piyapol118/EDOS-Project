@@ -1,0 +1,198 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nginx-legacy
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-edos-target
+  namespace: nginx-legacy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nginx-edos-target
+  template:
+    metadata:
+      labels:
+        app: nginx-edos-target
+    spec:
+      containers:
+      - name: nginx
+        image: node:20-slim
+        command: ["sh", "-c"]
+        args:
+        - |
+          cat << 'EOF' > server.js
+          const http = require('http');
+          const crypto = require('crypto');
+
+          // OWASP Password Storage Cheat Sheet Recommendation:
+          // scrypt with N = 2^14 (16,384 = 16 MiB RAM cost), r = 8, p = 1
+          const SCRYPT_SALT = 'static_salt_data';
+          const SCRYPT_OPTS = {
+              N: 8192, // 2^13 (8 MiB)
+              r: 8,
+              p: 1,
+              maxmem: 64 * 1024 * 1024
+          };
+
+          function hashPassword(password) {
+              return crypto.scryptSync(password, SCRYPT_SALT, 64, SCRYPT_OPTS);
+          }
+
+          const userStore = new Map([
+              ['demo_user', hashPassword('demo_password_123')],
+              ['test_agent', hashPassword('test_pass_456')],
+          ]);
+
+          const server = http.createServer((req, res) => {
+              if (req.method === 'GET' && (req.url === '/' || req.url === '/healthz')) {
+                  res.writeHead(200, { 'Content-Type': 'text/html' });
+                  res.end('<h1>EDoS Testbed - scrypt Auth Service Running</h1>');
+              } else if (req.method === 'GET' && (req.url === '/heavy-logic' || req.url === '/heavy-logic.html')) {
+                  const inputHash = hashPassword('heavy_attack_payload_password');
+                  res.writeHead(200, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({ status: 'ok', compute: 'scrypt-2^14', hash: inputHash.toString('hex') }));
+              } else if (req.method === 'POST' && req.url === '/api/login-simple') {
+                  let body = '';
+                  req.on('data', chunk => {
+                      body += chunk.toString();
+                      if (body.length > 65536) {
+                          res.writeHead(413, { 'Content-Type': 'application/json' });
+                          res.end(JSON.stringify({ error: 'payload_too_large' }));
+                          req.destroy();
+                      }
+                  });
+                  req.on('end', () => {
+                      try {
+                          const payload = JSON.parse(body || '{}');
+                          const username = payload.username || '';
+                          const password = payload.password || '';
+
+                          const inputHash = hashPassword(password);
+                          const storedHash = userStore.get(username);
+
+                          const isValid = storedHash
+                              ? crypto.timingSafeEqual(inputHash, storedHash)
+                              : false;
+
+                          if (isValid) {
+                              res.writeHead(200, { 'Content-Type': 'application/json' });
+                              res.end(JSON.stringify({
+                                  status: 'ok',
+                                  username,
+                                  token: 'scrypt-session-token'
+                              }));
+                          } else {
+                              res.writeHead(401, { 'Content-Type': 'application/json' });
+                              res.end(JSON.stringify({ error: 'invalid_credentials' }));
+                          }
+                      } catch (err) {
+                          res.writeHead(400, { 'Content-Type': 'application/json' });
+                          res.end(JSON.stringify({ error: 'bad_request' }));
+                      }
+                  });
+              } else {
+                  res.writeHead(404);
+                  res.end();
+              }
+          });
+
+          server.listen(80, '0.0.0.0', () => {
+              console.log("Auth Server running on port 80 (scrypt N=2^14, r=8, p=1)");
+          });
+          EOF
+          node server.js
+        ports:
+        - containerPort: 80
+        resources:
+          requests:
+            cpu: 30m
+            memory: 48Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 80
+          initialDelaySeconds: 2
+          periodSeconds: 2
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-c", "sleep 5"]
+
+      - name: envoy-sidecar
+        image: envoyproxy/envoy:v1.29-latest
+        args: ["-c", "/etc/envoy/envoy.yaml"]
+        ports:
+        - containerPort: 10000
+          name: envoy-https
+        resources:
+          requests:
+            cpu: 20m
+            memory: 24Mi
+          limits:
+            cpu: 200m
+            memory: 64Mi
+        volumeMounts:
+        - name: envoy-config-volume
+          mountPath: /etc/envoy
+        - name: envoy-certs-volume
+          mountPath: /etc/envoy/certs
+          readOnly: true
+      volumes:
+      - name: envoy-config-volume
+        configMap:
+          name: envoy-sidecar-config
+          items:
+          - key: envoy.yaml
+            path: envoy.yaml
+      - name: envoy-certs-volume
+        secret:
+          secretName: envoy-certs
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx-edos-target-svc
+  namespace: nginx-legacy
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: nginx-edos-target
+  ports:
+  - port: 80
+    targetPort: 10000
+    nodePort: 30401
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: nginx-edos-target
+  namespace: nginx-legacy
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: nginx-edos-target
+  minReplicas: 1
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 30
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 60  # จากเดิม 300 วิ เหลือแค่ 15 วินาที!
+      policies:
+      - type: Percent
+        value: 100                   # สั่งลดลงได้ทีเดียว 100% (ยุบฮวบเลย)
+        periodSeconds: 60

@@ -29,15 +29,21 @@ spec:
           cat << 'EOF' > server.js
           const http = require('http');
           const crypto = require('crypto');
-          const { webcrypto } = crypto;
 
-          let mockKeyPair;
+          const AUTH_SALT = 'static_salt_data';
 
-          const SCRYPT_SALT = 'static_salt_data';
-          const SCRYPT_OPTS = { N: 16384, r: 8, p: 1 };
+          // PBKDF2 (RFC 8018) - ฟังก์ชันแฮชรหัสผ่านมาตรฐาน
+          // ปรับค่า PBKDF2_ITERATIONS เพื่อจูน CPU load:
+          //   100  → ~10% CPU    (เบามาก)
+          //   500  → ~20% CPU    (เบา)
+          //  1000  → ~25-30% CPU (พอดี - 1 Pod รับ Normal Traffic ได้เต็มพิกัด)
+          //  5000  → ~80% CPU    (หนัก - จะ Scale เร็ว)
+          // 10000  → Scale หลาย Pods ทันที
+          const PBKDF2_ITERATIONS = 1000;
+          const PBKDF2_KEYLEN = 64;
 
           function hashPassword(password) {
-              return crypto.scryptSync(password, SCRYPT_SALT, 64, SCRYPT_OPTS);
+              return crypto.pbkdf2Sync(password, AUTH_SALT, PBKDF2_ITERATIONS, PBKDF2_KEYLEN, 'sha256');
           }
 
           const userStore = new Map([
@@ -45,16 +51,7 @@ spec:
               ['test_agent', hashPassword('test_pass_456')],
           ]);
 
-          async function initCrypto() {
-              mockKeyPair = await webcrypto.subtle.generateKey(
-                  { name: "ECDSA", namedCurve: "P-256" },
-                  true,
-                  ["sign", "verify"]
-              );
-              console.log("Real ECDSA Keypair generated successfully.");
-          }
-
-          const server = http.createServer(async (req, res) => {
+          const server = http.createServer((req, res) => {
               if (req.method === 'GET' && req.url === '/') {
                   res.writeHead(200, { 'Content-Type': 'text/html' });
                   res.end(`
@@ -65,8 +62,7 @@ spec:
                         <p>Status: running</p>
                         <p>Endpoints:</p>
                         <ul>
-                          <li>POST /api/verify-pin-keypair (ECDSA challenge-response)</li>
-                          <li>POST /api/login-simple (username + password hash only)</li>
+                          <li>POST /api/login-simple (Optimized SHA-256 Auth)</li>
                         </ul>
                       </body>
                     </html>
@@ -74,10 +70,17 @@ spec:
 
               } else if (req.method === 'POST' && req.url === '/api/login-simple') {
                   let body = '';
-                  req.on('data', chunk => { body += chunk.toString(); });
+                  req.on('data', chunk => {
+                      body += chunk.toString();
+                      if (body.length > 65536) {
+                          res.writeHead(413, { 'Content-Type': 'application/json' });
+                          res.end(JSON.stringify({ error: 'payload_too_large' }));
+                          req.destroy();
+                      }
+                  });
                   req.on('end', () => {
                       try {
-                          const payload = JSON.parse(body);
+                          const payload = JSON.parse(body || '{}');
                           const username = payload.username || '';
                           const password = payload.password || '';
 
@@ -106,36 +109,13 @@ spec:
                   });
 
               } else if (req.method === 'POST' && req.url === '/api/verify-pin-keypair') {
-                  let body = '';
-                  req.on('data', chunk => { body += chunk.toString(); });
-                  req.on('end', async () => {
-                      try {
-                          const payload = JSON.parse(body);
-
-                          const dummyData = new TextEncoder().encode(payload.challenge || "default_challenge");
-                          const dummySig = Buffer.from(payload.signature || "", 'base64');
-
-                          await webcrypto.subtle.verify(
-                              { name: "ECDSA", hash: "SHA-256" },
-                              mockKeyPair.publicKey,
-                              dummySig,
-                              dummyData
-                          ).catch(() => {});
-
-                          crypto.scryptSync(payload.agentCode || "anonymous", SCRYPT_SALT, 64, SCRYPT_OPTS);
-
-                          res.writeHead(200, { 'Content-Type': 'application/json' });
-                          res.end(JSON.stringify({
-                              token: "real-computed-session-token",
-                              type: "agent",
-                              nextPage: "/dashboard"
-                          }));
-
-                      } catch (err) {
-                          res.writeHead(400, { 'Content-Type': 'application/json' });
-                          res.end(JSON.stringify({ error: "bad_request" }));
-                      }
-                  });
+                  // Legacy stub endpoint (ปิดการคำนวณ ECDSA / scrypt ที่กิน CPU)
+                  res.writeHead(200, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({
+                      status: 'ok',
+                      token: 'legacy-session-token',
+                      type: 'agent'
+                  }));
 
               } else {
                   res.writeHead(404);
@@ -143,16 +123,14 @@ spec:
               }
           });
 
-          initCrypto().then(() => {
-              server.listen(80, '0.0.0.0', () => {
-                  console.log("Auth Server running on port 80 (login-simple + verify-pin-keypair)");
-              });
+          server.listen(80, '0.0.0.0', () => {
+              console.log("Auth Server running on port 80 (login-simple optimized with SHA-256)");
           });
           EOF
           node server.js
         resources:
           requests:
-            cpu: "100m"
+            cpu: "30m"
           limits:
             cpu: "200m"
 
@@ -164,7 +142,7 @@ spec:
           name: metrics
         resources:
           requests:
-            cpu: "100m"
+            cpu: "30m"
           limits:
             cpu: "200m"
         volumeMounts:

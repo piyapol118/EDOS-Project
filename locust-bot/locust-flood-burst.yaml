@@ -1,0 +1,84 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: locust-flood-burst-script
+  namespace: default
+data:
+  locustfile.py: |
+    import random
+    import string
+    import urllib3
+    from locust import HttpUser, task, between
+
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    def random_username(n=8):
+        return ''.join(random.choices(string.ascii_lowercase + string.digits, k=n))
+
+    class FloodAttacker(HttpUser):
+        # ยิงรัวระดับสูง (15 - 30 req/s ต่อ user) เพื่อให้ทราฟฟิกรวมทะลุ Envoy Rate Limit 500 RPS
+        wait_time = between(0.02, 0.06)
+        connection_timeout = 10.0
+        network_timeout = 10.0
+
+        @task
+        def attack_endpoint(self):
+            payload = {
+                "username": random_username(),
+                "password": random_username(12),
+            }
+            # ส่งคำขอเข้า /api/login-simple
+            with self.client.post(
+                "/api/login-simple",
+                json=payload,
+                verify=False,
+                catch_response=True,
+            ) as resp:
+                # 200 = ผ่านสำเร็จ
+                # 401 = รหัสผ่านไม่ผ่าน (ปกติของ login ปลอม)
+                # 403 = โดน Entropy Detector (Lua Filter) ดักบล็อก
+                # 429 = โดน Envoy Local Rate Limit ดักบล็อก (เกิน 500 RPS)
+                if resp.status_code in (200, 401, 403, 429):
+                    resp.success()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: locust-flood-burst
+  namespace: default
+spec:
+  replicas: 25
+  selector:
+    matchLabels:
+      app: locust-flood-burst
+  template:
+    metadata:
+      labels:
+        app: locust-flood-burst
+    spec:
+      containers:
+      - name: locust
+        image: locustio/locust:2.31.1
+        imagePullPolicy: IfNotPresent
+        args:
+          - "-f"
+          - "/config/locustfile.py"
+          - "--host=https://nginx-sidecar-service:80"
+          - "--headless"
+          - "--users=2"
+          - "--spawn-rate=2"
+          - "--run-time=10m"
+        volumeMounts:
+        - name: locust-script
+          mountPath: /config
+        resources:
+          requests:
+            cpu: "40m"
+            memory: "64Mi"
+          limits:
+            cpu: "120m"
+            memory: "128Mi"
+      volumes:
+      - name: locust-script
+        configMap:
+          name: locust-flood-burst-script

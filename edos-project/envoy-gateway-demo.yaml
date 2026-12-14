@@ -66,6 +66,15 @@ data:
               - name: envoy.filters.http.router
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          # HTTPS: TLS termination ที่ Gateway (ใช้ cert จาก secret envoy-certs)
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                tls_certificates:
+                - certificate_chain: { filename: "/etc/envoy/certs/tls.crt" }
+                  private_key: { filename: "/etc/envoy/certs/tls.key" }
       clusters:
       - name: nginx_backend_cluster
         connect_timeout: 0.25s
@@ -117,10 +126,16 @@ spec:
         volumeMounts:
         - name: config-volume
           mountPath: /etc/envoy
+        - name: certs-volume
+          mountPath: /etc/envoy/certs
+          readOnly: true
       volumes:
       - name: config-volume
         configMap:
           name: envoy-gateway-config
+      - name: certs-volume
+        secret:
+          secretName: envoy-certs
 ---
 apiVersion: v1
 kind: Service
@@ -133,9 +148,9 @@ spec:
   selector:
     app: envoy-gateway
   ports:
-  - name: http
+  - name: https
     protocol: TCP
-    port: 80
+    port: 443
     targetPort: 10000
     nodePort: 31984
   - name: metrics

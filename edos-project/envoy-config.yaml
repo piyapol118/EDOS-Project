@@ -102,12 +102,6 @@ data:
                     max_tokens: 500
                     tokens_per_fill: 500
                     fill_interval: 1s
-                  filter_enabled:
-                    runtime_key: local_rate_detector
-                    default_value: { numerator: 100, denominator: HUNDRED }
-                  filter_enforced:
-                    runtime_key: local_rate_enforcer
-                    default_value: { numerator: 100, denominator: HUNDRED }
               - name: envoy.filters.http.router
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

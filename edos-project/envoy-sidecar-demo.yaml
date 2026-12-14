@@ -19,6 +19,12 @@ data:
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
               stat_prefix: ingress_http
+              request_headers_timeout: 3s
+              stream_idle_timeout: 5s
+              common_http_protocol_options:
+                idle_timeout: 5s
+                max_connection_duration: 30s
+                max_requests_per_connection: 5
               access_log:
               - name: envoy.access_loggers.stdout
                 typed_config:
@@ -87,7 +93,7 @@ data:
       clusters:
       - name: nginx_local_cluster
         connect_timeout: 0.25s
-        type: LOGICAL_DNS
+        type: STATIC
         lb_policy: ROUND_ROBIN
         load_assignment:
           cluster_name: nginx_local_cluster

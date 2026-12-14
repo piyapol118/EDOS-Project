@@ -1,0 +1,99 @@
+====================================================================
+ATTACK & EXPERIMENT PARAMETER PLAN (โครงงาน 2)
+วัตถุประสงค์: แยกแยะ Parameter ของ Flood / Slowloris / Yo-Yo / Flash Crowd
+ให้ชัดเจนทั้งในสไลด์พรีเซนต์และใช้ทำ Sensitivity Analysis เทียบกับ ASG Policy
+====================================================================
+
+1. ตัวแปรควบคุมกลาง (Global Control Variables — กำหนดเป็นมาตรฐานเดียวกัน)
+--------------------------------------------------------------------
+- Observation Time Frame   : กรอบเวลาสังเกตการณ์รวม (เช่น 93 นาทีจาก Dataset หรือ 60 นาทีจริง แทน 5 นาที)
+- Peak Concurrent Users    : จำนวนบอต/ผู้ใช้สูงสุด (เช่น 150 users หรือ N pods)
+- Target Endpoint          : ปลายทางเดียวกัน (เช่น POST /api/login-simple หรือ GET /heavy-logic)
+- Per-User Pacing          : อัตราการส่งต่อ 1 user (เช่น constant_pacing(1.0))
+- Connection Persistence   : Keep-Alive vs Connection: close (ต้องระบุชัด เพราะ close กิน CPU TLS สูงกว่ามาก)
+- Source IP Distribution   : Single IP vs Distributed N Attacker IPs (กำหนดจำนวน Unique Attacker IPs ให้ชัด)
+- Total Request Budget     : โควตาคำขอรวม (กรณีทดสอบ Fixed Attack Budget เปรียบเทียบความคุ้มค่าของโจร)
+
+====================================================================
+2. Parameter เฉพาะของแต่ละรูปแบบการโจมตี (จุดสร้างความแตกต่างในสไลด์)
+====================================================================
+
+[A] Yo-Yo Attack (Oscillation / Periodic Waveform — เจาะช่องโหว่ HPA)
+--------------------------------------------------------------------
+* ตัวแปรที่มีอยู่ในโค้ดแล้ว (ควรดึงขึ้นมาโชว์บนสไลด์ให้ครบ):
+  - CYCLE_TIME (T_cycle)   : ความยาว 1 รอบคลื่น (ใน yoyo-attack.py = 90s | ใน K8s yaml = 120s)
+  - ON_DURATION (t_on)     : ช่วงปล่อยโหลด/Spike (60s หรือ 80s)
+  - OFF_DURATION (t_off)   : ช่วงหยุดพัก/Stealth (30s หรือ 40s)
+  - SPAWN_RATE             : อัตราการเพิ่ม/ลด users (15 users/s -> ใช้เวลา ramp 10s สำหรับ 150 users)
+  - POD_OFFSET / RATE_FACTOR : (ใน K8s yaml) การเหลื่อมเวลา 0–14s และความเร็ว 0.75x–1.35x ต่อ Pod
+
+* ตัวแปรที่ควรแยก/เพิ่มเพื่อทำ Parameter Tuning (ตาม Paper Yo-Yo มาตรฐาน):
+  - t_ramp_up              : ระยะเวลาไต่ระดับขาขึ้น (เช่น ชัน 5s vs ค่อย ๆ ไต่ 30s — เทียบผลต่อ HPA scaleUp stabilization)
+  - t_hold (t_peak)        : ระยะเวลาคาโหลดสูงสุดหลัง ramp-up เสร็จ (แยกจากช่วงไต่ขึ้น)
+  - t_ramp_down            : ระยะเวลาผ่อนโหลดขาลง (แยกจากอัตราขาขึ้น เช่น ตัดฮวบ 5s vs ค่อย ๆ ผ่อน 20s)
+  - t_off vs HPA_Cooldown  : อัตราส่วนช่วงพักต่อ HPA scaleDown window (เช่น t_off = 0.5x, 0.8x, 1.2x ของ Cooldown)
+  - Duty Cycle (%)         : สัดส่วนเวลาที่ยิงจริง = (t_ramp_up + t_hold) / T_cycle
+                             (ยิ่ง Duty Cycle ต่ำ เช่น 30–50% แต่ยังเลี้ยง Pod ได้ = ยิ่งโชว์พลัง EDoS ชัด)
+  - Burst Intensity (k)    : ความแรงช่วงพีคเทียบกับ Baseline (k = Peak_RPS / Baseline_RPS เช่น 5x, 10x, 20x)
+  - Number of Cycles (N)   : จำนวนรอบคลื่นทั้งหมดในกรอบเวลาทดลอง
+
+[B] Slowloris Attack (Low-and-Slow / Connection Exhaustion)
+--------------------------------------------------------------------
+* ตัวแปรที่มีอยู่ในโค้ด slow-loris.py แล้ว (ควรดึงขึ้นมาโชว์บนสไลด์):
+  - Header Drip Delay      : หน่วงเวลาระหว่างส่ง HTTP Header แต่ละบรรทัด (ปัจจุบัน = 0.05s x 4 บรรทัด)
+  - Response Read Chunk    : ขนาดการอ่านข้อมูลขาออกทีละน้อย / Slow Read (ปัจจุบัน = 128 bytes/chunk)
+  - Response Read Delay    : หน่วงเวลาระหว่างอ่านแต่ละ chunk (ปัจจุบัน = 0.05s)
+  - Requests per Connection: จำนวนรอบที่ reuse connection ผ่าน keep-alive (ปัจจุบัน = 5 cycles/socket)
+  - Inter-Request Delay    : เวลาพักระหว่างรอบใน socket เดิม (ปัจจุบัน = 0.1s)
+  - Socket Timeout (Client): เวลารอสูงสุดฝั่ง client (ปัจจุบัน = 10s)
+
+* ตัวแปรที่ควรเพิ่ม/ปรับเพื่อเทียบกับ Timeout Policy ของ Envoy:
+  - Header Hold Duration   : เวลาดองก่อนปิดท้าย Header (\r\n\r\n) เช่น 0.5s vs 2s vs 4s
+                             (ไว้เทียบตรง ๆ กับ Envoy request_headers_timeout: 3s)
+  - Connection Hold Target : เป้าหมายเวลาแช่ต่อ 1 connection (เทียบกับ Envoy max_connection_duration: 30s)
+  - Max Sockets per IP     : จำนวนท่อ TCP ที่เปิดแช่พร้อมกันต่อ 1 IP
+  - Source IP Mode         : Single IP vs Distributed IPs (ทดสอบผลต่อ Per-IP limit และ Entropy)
+
+[C] Burst Flood Attack (Volumetric DoS / Flash Spike)
+--------------------------------------------------------------------
+* ตัวแปรที่มีอยู่ในโค้ด burst_flood_attack.py แล้ว:
+  - TARGET_TOTAL_REQUESTS  : โควตาคำขอรวม (เช่น 20,000 reqs)
+  - BURST_USERS            : จำนวนผู้ใช้ช่วงกระแทก (150 users)
+  - SPAWN_RATE             : อัตราการอัดขึ้นทันที (50 users/s — ชันกว่า Yo-Yo)
+  - Connection Header      : Connection: close (บังคับ TLS Handshake ใหม่ทุกคำขอ)
+
+* ตัวแปรที่ควรระบุ/ปรับเพิ่ม:
+  - Burst Window Duration  : ช่วงเวลาที่ปล่อยโหลดก้อนเดียวจนหมดโควตา (เช่น 60–130s)
+  - Recovery / Idle Window : ช่วงเวลาที่เหลือหลังหยุดยิง เพื่อวัดความเร็วการ Scale Down ของ HPA
+  - Payload / Header Size  : ขนาด Request ปกติ (~100B) vs ขนาดใหญ่ (เช่น 8–16KB สำหรับเคสทดสอบ OOM/Memory)
+  - Target RPS Rate        : อัตราการยิงรวมเป้าหมาย (Peak RPS)
+
+[D] เคสเทียบสำคัญที่ควรเพิ่มในโครงงาน 2: Benign Normal vs Flash Crowd
+--------------------------------------------------------------------
+- Benign Normal Traffic    : Baseline RPS (เช่น 5–12 rps), Unique IPs สูง, wait_time กระจายตัวปกติ
+- Benign Flash Crowd       : (คนจริงแห่เข้าเว็บพร้อมกัน เช่น Flash Sale)
+  • Unique IPs             : สูงมาก (เช่น 300–1,000+ IPs)
+  • Requests per IP        : ต่ำมาก (1–3 reqs/IP/min) -> Normalized Entropy ยังสูง!
+  • Peak RPS               : สูงเทียบเท่าการโจมตี (ใช้พิสูจน์ว่า Entropy + ASG Policy แยกคนจริงออกจากโจรได้)
+
+====================================================================
+3. ตารางสรุป Parameter เปรียบเทียบ (เอาไปทำสไลด์นำเสนอได้เลย)
+====================================================================
+| มิติ / ตัวแปร              | Burst Flood      | Slowloris              | Yo-Yo Attack           | Flash Crowd (Benign) |
+|---------------------------|------------------|------------------------|------------------------|----------------------|
+| Pattern                   | Single Spike     | Low-and-Slow Hold      | Periodic ON/OFF Wave   | Organic Traffic Surge|
+| เป้าหมายหลัก               | ล่ม (DoS/CPU)    | Connection Pool เต็ม   | เลี้ยง HPA/ASG (EDoS)  | ผู้ใช้จริง (ห้ามบล็อก) |
+| Parameter เด่น            | Peak RPS, Budget | Header/Read Delay,     | t_ramp_up, t_hold,     | High Unique IPs,     |
+|                           | Burst Duration   | Chunk Size, Keep-Alive | t_ramp_down, t_off,    | Low Reqs/IP,         |
+|                           |                  | Cycles, Socket Hold    | Duty Cycle, N_cycles   | High Entropy         |
+| จังหวะเวลา (Timing)       | อัดก้อนเดียวจบ    | แช่ต่อเนื่องยาว ๆ       | สลับคา-หยุดตาม Cooldown | พุ่งตามเหตุการณ์จริง   |
+| มาตรการหลักที่รับมือ       | Rate Limit       | Connection Timeout     | Entropy + HPA/KEDA     | Auto-Scaling ปกติ     |
+
+====================================================================
+4. จุดที่ไม่เท่ากันในโค้ดปัจจุบัน (Audit Note — ควรปรับให้ตรงก่อนเทสต์จริง)
+====================================================================
+จากการเช็กไฟล์จริงในเครื่องตอนนี้ พบ 3 จุดที่ค่าไม่ตรงกันระหว่างสคริปต์ (อาจโดนกรรมการทักว่าไม่ Fair):
+1. TARGET_TOTAL_REQUESTS : burst_flood_attack.py ตั้ง 20,000 | yoyo-attack.py ตั้ง 25,000 (ควรตั้งเท่ากันถ้าเทียบ Budget)
+2. Connection Header     : burst_flood_attack.py ใส่ "Connection": "close" | yoyo-attack.py ใช้ Keep-Alive
+3. SPAWN_RATE & IP Mode  : burst = 50/s, yoyo = 15/s | slow-loris.py ยังเป็น Single IP (ไม่ได้ spoof IP)
+   -> ควรระบุเหตุผลให้ชัดบนสไลด์ว่าอันไหนตั้งใจให้ต่างตามธรรมชาติการโจมตี และอันไหนต้องล็อกให้เท่ากัน

@@ -14,6 +14,7 @@ Usage:
 
 import os
 import sys
+import json
 import math
 import random
 import warnings
@@ -34,29 +35,35 @@ MIN_IPS_FOR_HISTORY      = 5        # ขั้นต่ำ unique IPs เพื
 MIN_REQUESTS_FOR_HISTORY = 30       # ขั้นต่ำ total requests เพื่ออัปเดต history
 
 # ─── EDoS Yo-Yo Parameters ─────────────────────────────────────
-N_EDOS_IPS               = 17       # จำนวน Attacker IPs (จำลอง 17 pods จาก locust-heavy-yoyo)
-EDOS_REQS_PER_IP_ON      = (80, 150)  # request range ต่อ IP ใน ON phase (ต่อ interval 60s)
+N_EDOS_IPS               = 50      # จำนวน Attacker IPs (จำลอง 17 pods จาก locust-heavy-yoyo)
+EDOS_REQS_PER_IP_ON      = (100, 300)  # request range ต่อ IP ใน ON phase (ต่อ interval 60s)
 EDOS_CYCLE_ON            = 2        # จำนวน interval ที่ ON (80s ~ 1-2 intervals @60s)
 EDOS_CYCLE_OFF           = 1        # จำนวน interval ที่ OFF (40s ~ 1 interval @60s)
 EDOS_DURATION_CYCLES     = 5        # จำนวน cycle ON-OFF ทั้งหมด (5 cycles x 3 = 15 intervals)
 EDOS_IP_PREFIX           = "10.42.0"  # prefix สำหรับ Attacker IPs
 
 # ─── Entropy Ratio Verification Parameters ─────────────────────
-DELTA_ATTACK             = 0.95     # threshold สำหรับ Attacker cluster
-DELTA_SUSPICIOUS         = 0.95     # threshold สำหรับ Suspicious cluster
+DELTA_ATTACK             = 0.9     # threshold สำหรับ Attacker cluster
+DELTA_SUSPICIOUS         = 0.9    # threshold สำหรับ Suspicious cluster
 
 # ─── Warmup / Baseline Training ────────────────────────────────
 WARMUP_INTERVALS         = 3        # จำนวน interval แรกสำหรับฝึก baseline (ไม่ detect attack, สะสม H_norm เข้า history)
 
 # ─── Volume-Weighted Entropy (แนวทางที่ 2) ─────────────────────
 ENABLE_VOLUME_WEIGHTING  = True     # เปิด/ปิด การถ่วงน้ำหนัก Entropy ด้วยปริมาณ Request
-VOLUME_TOLERANCE         = 3.0      # ยอมรับ traffic แกว่งตัวได้ 3.0 เท่าของ baseline ปกติโดยไม่ถูก penalty
+VOLUME_TOLERANCE         = 4.0      # ยอมรับ traffic แกว่งตัวได้ 3.0 เท่าของ baseline ปกติโดยไม่ถูก penalty
 
 # ─── Traffic Timeline Layout (ตรงตาม Timeline จริง 93 Intervals ของ Dataset) ──
 EDOS_START_INTERVAL       = 25       # ตำแหน่ง Interval เริ่มแทรก EDoS (เช่น นาทีที่ 25)
 # benign_before: interval 0 ถึง 24 (25 intervals)
 # edos: 15 intervals (ON/OFF cycling)
 # benign_after: interval 40 ถึง 92 (53 intervals จนจบ dataset ทั้งหมด ไม่ตัดทิ้ง)
+
+# ─── HPA & Cloud Cost Simulation Parameters ───────────────────
+HPA_MIN_PODS             = 1        # ขั้นต่ำจำนวน Pod ใน HPA
+HPA_MAX_PODS             = 10       # สูงสุดจำนวน Pod ใน HPA
+HPA_TARGET_CPU_PERCENT   = 30.0     # Target CPU utilization % จาก kubectl get hpa
+POD_BASELINE_CAPACITY    = 800.0    # ปริมาณ Request/interval ที่ทำให้ 1 Pod ทำงานที่ Target CPU (30%)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -223,7 +230,7 @@ def load_benign_intervals(file_path: str):
 def generate_edos_yoyo_traffic():
     """
     สังเคราะห์ EDoS Yo-Yo traffic ตามพฤติกรรม locust-heavy-yoyo.yaml
-    
+
     คืนค่า list ของ (ip_counts_dict, phase_label)
     phase_label = "edos_on" หรือ "edos_off"
     """
@@ -332,6 +339,11 @@ def run_detection(merged_traffic, attacker_ips_set):
                 "ratio_confirmed": 0,
                 "ratio_cleared": 0,
                 "newly_blocked": 0,
+                "est_cpu_unprot": 0.0,
+                "pods_unprot": 1,
+                "est_cpu_prot": 0.0,
+                "pods_prot": 1,
+                "blocked_reqs": 0,
             })
             continue
 
@@ -427,6 +439,21 @@ def run_detection(merged_traffic, attacker_ips_set):
                     ratio_cleared += 1
                     ratio_details.append((suspect_ip, suspect_count, cluster_name, ratio, "CLEARED"))
 
+        # 6. HPA & Cloud Cost Simulation Model
+        # Baseline capacity per pod at target 30% CPU:
+        baseline_capacity = float(np.mean(request_history[-20:])) * 1.2 if len(request_history) >= 3 else POD_BASELINE_CAPACITY
+
+        # Scenario A: Unprotected (No mitigation - all traffic reaches backend)
+        reqs_unprot = total_reqs
+        est_cpu_unprot = (reqs_unprot / max(baseline_capacity, 1)) * HPA_TARGET_CPU_PERCENT
+        pods_unprot = min(HPA_MAX_PODS, max(HPA_MIN_PODS, math.ceil(reqs_unprot / max(baseline_capacity, 1))))
+
+        # Scenario B: Protected (Entropy Detector + Envoy Lua 403 Blocking)
+        blocked_reqs_in_interval = sum(ip_counts[ip] for ip in all_blocked_ips if ip in ip_counts)
+        reqs_prot = max(0, total_reqs - blocked_reqs_in_interval)
+        est_cpu_prot = (reqs_prot / max(baseline_capacity, 1)) * HPA_TARGET_CPU_PERCENT
+        pods_prot = min(HPA_MAX_PODS, max(HPA_MIN_PODS, math.ceil(reqs_prot / max(baseline_capacity, 1))))
+
         results.append({
             "interval": interval_num,
             "phase": f"{phase} (warmup)" if is_warmup else phase,
@@ -442,6 +469,11 @@ def run_detection(merged_traffic, attacker_ips_set):
             "ratio_confirmed": ratio_confirmed,
             "ratio_cleared": ratio_cleared,
             "newly_blocked": newly_blocked,
+            "est_cpu_unprot": round(est_cpu_unprot, 1),
+            "pods_unprot": pods_unprot,
+            "est_cpu_prot": round(est_cpu_prot, 1),
+            "pods_prot": pods_prot,
+            "blocked_reqs": blocked_reqs_in_interval,
         })
 
         # Logging per interval
@@ -460,9 +492,10 @@ def run_detection(merged_traffic, attacker_ips_set):
             marker = " TN"
 
         vf_str = f" H_score={h_score:.4f} (vf={volume_factor:.2f})" if ENABLE_VOLUME_WEIGHTING else ""
-        print(f"  [{interval_num:3d}] {phase:15s} | IPs={n_unique_ips:4d} Reqs={total_reqs:6d} | "
+        hpa_log = f"HPA: Unprot={pods_unprot:2d}p ({est_cpu_unprot:3.0f}%) | Prot={pods_prot:2d}p ({est_cpu_prot:3.0f}%)"
+        print(f"  [{interval_num:3d}] {phase:15s} | Reqs={total_reqs:6d} | "
               f"H_norm={h_norm:.4f}{vf_str} beta={beta_lower:.4f} | "
-              f"Detect={status:6s} Actual={actual:12s} |{marker}")
+              f"{hpa_log} |{marker}")
 
         if ratio_details:
             for s_ip, s_count, s_cluster, s_ratio, s_verdict in ratio_details:
@@ -485,9 +518,8 @@ def print_metrics(results, all_blocked_ips, attacker_ips_set):
     print("\n" + "=" * 110)
     print("FULL INTERVAL RESULTS:")
     print("=" * 110)
-    display_cols = ["interval", "phase", "unique_ips", "total_reqs", "h_norm",
-                    "h_score", "vol_factor", "beta_lower", "detected", "actual_attack",
-                    "kmeans_attackers", "ratio_confirmed", "ratio_cleared", "newly_blocked"]
+    display_cols = ["interval", "phase", "total_reqs", "h_score", "beta_lower", "detected",
+                    "est_cpu_unprot", "pods_unprot", "est_cpu_prot", "pods_prot", "blocked_reqs"]
     print(res_df[display_cols].to_string(index=False))
 
     # Interval-level Confusion Matrix
@@ -563,6 +595,35 @@ def print_metrics(results, all_blocked_ips, attacker_ips_set):
         print(f"    FP IPs: {sorted(blocked_normal_ips)}")
     print(f"  Total blocked IPs                 : {len(all_blocked_ips)}")
 
+    # ─── HPA Pod Scaling & Cloud Cost Mitigation Analysis ─────────
+    total_unprot_pod_intervals = int(res_df["pods_unprot"].sum())
+    total_prot_pod_intervals = int(res_df["pods_prot"].sum())
+    saved_pod_intervals = total_unprot_pod_intervals - total_prot_pod_intervals
+    saved_pct = (saved_pod_intervals / total_unprot_pod_intervals * 100) if total_unprot_pod_intervals > 0 else 0.0
+
+    peak_unprot_pods = int(res_df["pods_unprot"].max())
+    peak_prot_pods = int(res_df["pods_prot"].max())
+    peak_unprot_cpu = float(res_df["est_cpu_unprot"].max())
+    peak_prot_cpu = float(res_df["est_cpu_prot"].max())
+
+    total_reqs_all = int(res_df["total_reqs"].sum())
+    total_blocked_reqs = int(res_df["blocked_reqs"].sum())
+    blocked_pct = (total_blocked_reqs / total_reqs_all * 100) if total_reqs_all > 0 else 0.0
+
+    print("\n" + "=" * 110)
+    print("HPA POD SCALING & CLOUD RESOURCE MITIGATION ANALYSIS:")
+    print("=" * 110)
+    print(f"  Kubernetes HPA Target Policy  : TargetCPU={HPA_TARGET_CPU_PERCENT:.0f}%, MinPods={HPA_MIN_PODS}, MaxPods={HPA_MAX_PODS}")
+    print(f"  Total Requests in Timeline    : {total_reqs_all:,} requests")
+    print(f"  Malicious Reqs Blocked (Envoy): {total_blocked_reqs:,} requests dropped at edge ({blocked_pct:.2f}%)")
+    print(f"  Peak CPU Demand (No Defense)  : {peak_unprot_cpu:.1f}% -> Scaled to {peak_unprot_pods} Pods")
+    print(f"  Peak CPU Demand (With Defense): {peak_prot_cpu:.1f}% -> Capped at {peak_prot_pods} Pods")
+    print(f"  Total Pod-Interval Workload   :")
+    print(f"    * Without Defense (Baseline): {total_unprot_pod_intervals} pod-intervals (EDoS Overprovisioning)")
+    print(f"    * With Defense (Our System) : {total_prot_pod_intervals} pod-intervals (Controlled Scale)")
+    print(f"  Cloud Resource & Cost Saved   : {saved_pct:.2f}% (Prevented {saved_pod_intervals} unnecessary pod-intervals)")
+    print("=" * 110)
+
     # Parameters Summary
     print("\n" + "=" * 110)
     print("PARAMETERS USED:")
@@ -623,6 +684,16 @@ def main():
     print(f"  EDoS-ON intervals : {n_edos_on}")
     print(f"  Attacker IPs      : {attacker_ips[0]} - {attacker_ips[-1]} ({len(attacker_ips)} IPs)")
     print()
+
+    # Export replay JSON for entropy_service.py --replay
+    replay_json_path = "edos_replay_traffic.json"
+    replay_payload = [
+        {"interval": idx, "phase": phase, "actual_attack": is_atk, "ip_counts": counts}
+        for idx, (counts, is_atk, phase) in enumerate(merged, 1)
+    ]
+    with open(replay_json_path, "w", encoding="utf-8") as f:
+        json.dump(replay_payload, f, indent=2)
+    print(f"Exported standard replay file for entropy_service: {replay_json_path}")
 
     # 4. Run Detection Pipeline
     print("--- Running Detection Pipeline ---")

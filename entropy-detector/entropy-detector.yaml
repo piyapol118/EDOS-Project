@@ -64,6 +64,18 @@ spec:
           value: "INFO"
         - name: HTTP_PORT
           value: "8080"
+        - name: STD_MULTIPLIER
+          value: "2.0"
+        - name: WARMUP_INTERVALS
+          value: "3"
+        - name: ENABLE_VOLUME_WEIGHTING
+          value: "true"
+        - name: VOLUME_TOLERANCE
+          value: "3.0"
+        - name: DELTA_ATTACK
+          value: "0.9"
+        - name: DELTA_SUSPICIOUS
+          value: "0.9"
         ports:
         - containerPort: 8080
           name: http-api

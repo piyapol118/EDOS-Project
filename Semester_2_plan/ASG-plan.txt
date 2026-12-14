@@ -1,0 +1,61 @@
+====================================================================
+[NOTE] KEDA คืออะไร? (Kubernetes Event-driven Autoscaling)
+https://keda.sh/
+====================================================================
+- นิยาม: ตัวเสริม (Add-on) ของ Kubernetes ที่เข้ามาช่วยสั่ง Scale Pod ตาม "Event หรือ Metric ภายนอก" แทนที่จะดูแค่ CPU/RAM เหมือน HPA ปกติ
+- ต่างจาก HPA เดิมยังไง:
+  • HPA ปกติ: ดูได้แค่ CPU / Memory ของ Pod (โดนทราฟฟิกโจมตี/TLS overhead ปั่น CPU จนบวมง่าย)
+  • KEDA: ยิง PromQL ไปดึงค่าจาก Prometheus (ที่เครื่องเรามีอยู่แล้ว) มาคำนวณเป็นเงื่อนไขการสเกลเองได้ เช่น สเกลตามเฉพาะ Valid RPS (200/401) หรือผูกกับสถานะของ entropy-detector
+- ทำงานร่วมกับ HPA ยังไง:
+  • ไม่ได้มาลบทิ้งหรือแทนที่ HPA แต่ KEDA จะสร้างและคุม HPA (autoscaling/v2) อยู่ข้างใต้ให้อัตโนมัติ (แปลว่ายังปรับ scaleUp/scaleDown policy ของ HPA ร่วมด้วยได้ครบ)
+- จุดเด่นสำหรับงานวิจัย EDoS:
+  • ทำ "Attack-Aware / Entropy-Aware Auto-Scaling" ได้จริง (เช่น ถ้า entropy-detector แจ้งว่าโดนโจมตีอยู่ ให้ไม่นับ Request โจรมาสั่งสเกล Pod)
+  • ติดตั้งง่ายผ่าน Helm (helm install keda kedacore/keda) กิน RAM น้อยมาก (~100-200Mi)
+
+====================================================================
+ASG / AUTO-SCALING POLICY SHORT-NOTE (เรียงตามลำดับผลกระทบต่อระบบ EDoS)
+Environment: K3s v1.35.5 + Envoy Sidecar + Prometheus v3.12 + Entropy Detector
+====================================================================
+
+[⭐⭐⭐⭐⭐] PRIORITY 1 — ผลกระทบสูงสุด (ตัดวงจร EDoS / Yo-Yo โดยตรง)
+- KEDA + Prometheus (Valid-Traffic / Entropy-Aware Scaling) [ต้องลง KEDA ผ่าน Helm]
+  • สเกลตามเฉพาะ Valid RPS ที่ผ่านเข้า backend จริง (ไม่นับ 403/429) หรือผูกกับ flag edos_attack_active จาก entropy-detector เพื่อชะลอ/ล็อกการสเกลช่วงโดนโจมตี
+- HPA: spec.behavior.scaleDown.stabilizationWindowSeconds [Built-in] (เคยลองใช้เแล้ว)
+  • เวลาหน่วงก่อนยอมยุบ Pod (ค่าเดิม 300s = 5 นาที) — คือช่องโหว่หลักที่ Yo-Yo ใช้เลี้ยง Pod ค้างได้ฟรี ๆ ปรับลดเหลือ 60–120s ช่วยคืนทรัพยากรไวขึ้น (ต้องระวัง Pod Thrashing)
+- HPA: type: ContainerResource (container: crypto-backend-app) [Built-in]
+  • แยกวัด CPU เฉพาะแอปหลังบ้าน ตัด CPU ค่าถอดรหัส TLS/Lua/429 ของ envoy-sidecar ออก ไม่ให้ทราฟฟิกที่โดนบล็อกแล้วมาปั่น HPA ให้บวม
+
+[⭐⭐⭐⭐] PRIORITY 2 — ผลกระทบสูง (ชะลอการบวมของ Pod ปรับได้ทันทีใน HPA v2)
+- HPA: spec.behavior.scaleUp.stabilizationWindowSeconds [Built-in] (เคยลองใช้เแล้ว)
+  • เวลาหน่วงก่อนสั่งขยาย Pod (ค่าเดิม 0s = พุ่งทันที) — ปรับเป็น 30–120s ช่วยกรอง Spike สั้น ๆ ของ Yo-Yo ไม่ให้ระบบตกใจเพิ่ม Pod ไวเกินไป
+- HPA: spec.behavior.scaleUp.policies + selectPolicy: Min [Built-in] (เคยลองใช้เแล้ว)
+  • จำกัดความเร็วการขยาย Pod (Scaling Velocity Cap) เช่น เพิ่มได้ไม่เกิน 1–2 pods/60s แทนค่าเดิม (+4 pods หรือ +100% ทุก 15s) ลดการพุ่งทะลุ 10 Pods ในรอบเดียว
+- HPA: averageUtilization (Target CPU %) [Built-in] (เคยลองใช้เแล้ว)
+  • จุดเริ่มสั่งขยาย (ตอนนี้ตั้ง 30% ซึ่งไวมาก) — ลองเทียบ 30% vs 50% vs 70% ยิ่งตั้งสูงยิ่งประหยัด Pod แต่ Latency ช่วงพีคจะสูงขึ้น
+
+[⭐⭐⭐] PRIORITY 3 — ผลกระทบปานกลาง (คุมเสถียรภาพและเพดานงบประมาณ)
+- HPA: spec.behavior.scaleDown.policies [Built-in] (เคยลองใช้เแล้ว)
+  • กำหนดสปีดตอนยุบ Pod (เช่น ยุบทีละ 25% หรือ 1–2 pods/30s แทนยุบ 100% ทีเดียว) ป้องกันระบบวูบและลดอาการสร้าง-ลบ Pod รัว ๆ (Thrashing)
+- HPA: maxReplicas / minReplicas & ResourceQuota [Built-in] (เคยลองใช้เแล้ว)
+  • Hard Cap คุมเพดานค่าใช้จ่ายสูงสุดไม่ให้บิลพัง (Trade-off: ตั้งต่ำเกินไปจะเปลี่ยน EDoS ให้กลายเป็น DoS แทน)
+- KEDA: pollingInterval & cooldownPeriod [เมื่อใช้ KEDA] 
+  • คุมความถี่การดึง PromQL และเวลาพักก่อนลดขนาด ให้ซิงก์กับจังหวะ Interval ของ entropy-detector
+
+[⭐⭐] PRIORITY 4 — ผลกระทบรอง / จูนลึกระดับ K3s Control Plane
+- HPA: behavior.scaleUp/scaleDown.tolerance (HPAConfigurableTolerance) [เปิด Feature Gate ใน K3s]
+  • ตั้ง Deadband แบบไม่สมมาตร (Asymmetric Hysteresis) เช่น scaleUp.tolerance=0.20 (ขยายยากขึ้น) และ scaleDown.tolerance=0.05 (ยุบง่ายขึ้น)
+- K3s Flag: --horizontal-pod-autoscaler-sync-period [k3s.service]
+  • ความถี่ที่ HPA controller ตื่นมาคำนวณ (ค่าเดิม 15s) ปรับช้าลงช่วยลดความไวต่อ Spike ถี่ ๆ
+- K3s Flag: --horizontal-pod-autoscaler-cpu-initialization-period / initial-readiness-delay [k3s.service]
+  • ช่วงเวลาที่ไม่นำค่า CPU ของ Pod เกิดใหม่มาคิด (ค่าเดิม 5m / 30s) มีผลต่อจังหวะการคำนวณซ้ำตอนโดน Yo-Yo หลายรอบติดกัน
+
+[⭐] PRIORITY 5 — เสริมเชิงเปรียบเทียบ / ข้อจำกัดของ VM เครื่องเดียว
+- HPA: Multi-Metric (CPU + Memory คู่กัน) [Built-in]
+  • กันกรณีการโจมตีที่เน้นกิน RAM/Buffer (เช่น Slowloris หรือ Large Header) มากกว่ากิน CPU
+- VPA (Vertical Pod Autoscaler - Recommendation Mode) [Add-on เสริม]
+  • ใช้เทียบเชิงแนวคิดระหว่างการขยายขนาด Pod เดิม (Vertical) กับการเพิ่มจำนวน Pod (Horizontal)
+- Node-level ASG / Cluster Autoscaler / Karpenter [เล่นจริงไม่ได้บน VM 1 Node]
+  • ใช้เขียนอ้างอิงในเล่มว่า Pod-Hours จาก HPA/KEDA คือตัว Trigger หลักที่ไปกระตุ้น Node ASG / Cloud Billing ในระบบจริง
+
+
+

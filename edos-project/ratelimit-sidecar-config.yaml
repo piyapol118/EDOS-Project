@@ -15,7 +15,7 @@ data:
       - key: remote_address
         rate_limit:
           unit: second
-          requests_per_unit: 5
+          requests_per_unit: 10
 ---
 apiVersion: apps/v1
 kind: Deployment

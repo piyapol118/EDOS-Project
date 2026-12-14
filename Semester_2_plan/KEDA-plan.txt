@@ -1,0 +1,90 @@
+====================================================================
+KEDA PLAN — EVENT-DRIVEN & ATTACK-AWARE AUTO-SCALING (โครงงาน 2)
+Environment: K3s v1.35.5 + Envoy Sidecar + Prometheus v3.12 + Entropy Detector
+====================================================================
+
+1. KEDA คืออะไร? (เป็นตัวคุม asg ทั้งหมด แทนการใช้ kube โดยตรง หลักการคือไปดึง metrics จาก prometheus มาใช้กำหนด event)
+--------------------------------------------------------------------
+- KEDA (Kubernetes Event-driven Autoscaling) คือตัวเสริม (Add-on) ของ Kubernetes
+  ที่ใช้สั่ง Scale Pod ตาม "Event หรือ Metric ภายนอก" แทนที่จะดูแค่ CPU/RAM เหมือน HPA ปกติ
+- แทนที่เราจะไปเขียน HPA เองตรง ๆ เราจะเขียน Policy ทั้งหมดไว้ที่ไฟล์ "ScaledObject" ของ KEDA ที่เดียว
+- กินทรัพยากรน้อย (~100–200Mi RAM) ติดตั้งผ่าน Helm ได้ทันทีบน VM (ตอนนี้ RAM ว่าง ~12 GiB)
+
+2. กลไกการทำงานของ KEDA (Architecture & Flow)
+--------------------------------------------------------------------
+  Prometheus / Entropy Metric
+         │  (1. KEDA ยิง PromQL ถามทุก pollingInterval)
+         ▼
+       KEDA (Scaler + Metrics Adapter)
+         │  (2. ช่วง 0 <-> 1 Pod: KEDA คุม Deployment เอง)
+         │  (3. ช่วง 1 <-> N Pods: KEDA สร้างและป้อนค่าให้ K8s HPA ข้างใต้)
+         ▼
+      K8s HPA (autoscaling/v2 — ใช้ behavior scaleUp/scaleDown ที่เราตั้งใน ScaledObject)
+         │
+         ▼
+    Deployment (nginx-edos-sidecar-target)
+
+* ข้อควรระวังสำคัญ:
+  - ห้ามปล่อย HPA ตัวเดิม (nginx-edos-sidecar-target) ซ้อนกับ ScaledObject ของ KEDA
+  - ต้องลบ HPA เดิมออกก่อน แล้วให้ KEDA เป็นคนสร้างและคุม HPA ของมันขึ้นมาเอง (กันตีกัน)
+
+3. ทำไม KEDA ถึงเหมาะกับระบบใน VM ของเราตอนนี้?
+--------------------------------------------------------------------
+- ปัจจุบันเครื่องมี Prometheus v3.12.0 รันอยู่แล้ว (http://prometheus-server.default.svc.cluster.local:80)
+- Prometheus กำลัง Scrape metrics จาก Envoy Sidecar (:9901/stats/prometheus) ของ
+  nginx-edos-sidecar-target อยู่แล้ว (health=up) เช่น envoy_cluster_upstream_rq, cx_active
+- แก้จุดอ่อนของ CPU-based HPA ที่โดน TLS Handshake / 429 / 403 ปั่น CPU จน Pod บวมได้ตรงจุด
+
+4. แผนการติดตั้งและทดลอง KEDA (Step-by-Step)
+--------------------------------------------------------------------
+Step 1: ติดตั้ง KEDA ด้วย Helm
+  - helm repo add kedacore https://kedacore.github.io/charts
+  - helm repo update
+  - helm install keda kedacore/keda --namespace keda --create-namespace
+  - เช็ก Pod: kubectl get pods -n keda
+
+Step 2: ลบ HPA ตัวเดิมก่อนเปิดใช้งาน KEDA (เก็บไฟล์ backup ไว้ก่อน)
+  - kubectl get hpa nginx-edos-sidecar-target -n default -o yaml > hpa-backup.yaml
+  - kubectl delete hpa nginx-edos-sidecar-target -n default
+
+Step 3: ทดลอง Policy รูปแบบที่ 1 — Valid-Traffic-Only Scaling (Clean RPS)
+  - แนวคิด: สเกลตามเฉพาะอัตรา Request ที่ผ่าน Envoy เข้าแอปหลังบ้านจริง (ไม่นับ 403/429)
+  - PromQL ตัวอย่าง (ชี้ไปที่ Prometheus เดิม):
+      sum(rate(envoy_cluster_upstream_rq{cluster_name="nginx_local_cluster", envoy_response_code_class=~"2|4"}[1m]))
+      (หรือกรองไม่นับ 403/429 โดยตรงจาก envoy_http_downstream_rq_xx / upstream_rq)
+  - ผลที่คาดว่าจะเห็น: ต่อให้โจรยิง Flood/Yo-Yo หนักแค่ไหน ถ้าโดน Lua 403 ตัดทิ้งตั้งแต่หน้าประตู
+    ค่า Valid RPS จะไม่พุ่ง -> Pod ไม่บวมตามทราฟฟิกโจมตี
+
+Step 4: ทดลอง Policy รูปแบบที่ 2 — Entropy-Aware / Attack-Aware Scaling (จุดขายหลัก!)
+  - แนวคิด: ผสาน entropy-detector เข้ากับ Auto-Scaling Policy โดยตรง
+  - เพิ่ม Endpoint GET /metrics (Prometheus format) ใน entropy_service.py พ่นค่า:
+      • edos_attack_active (0 = ปกติ, 1 = กำลังโดนโจมตี)
+      • edos_normalized_entropy (0.0 – 1.0)
+      • edos_blocked_ips_count
+  - ให้ Prometheus scrape entropy-detector-svc:8080/metrics
+  - เขียน PromQL ใน KEDA ScaledObject:
+      • ช่วงปกติ (edos_attack_active == 0) -> สเกลตามโหลดจริงตามปกติ
+      • ช่วงโดนโจมตี (edos_attack_active == 1) -> ลดน้ำหนัก/กรองเฉพาะ non-blocked RPS
+        หรือชะลอการสเกล เพื่อป้องกันไม่ให้ Yo-Yo Attack หลอกปั่น Pod ขึ้นไประหว่างรอระบบแบน IP
+
+Step 5: ปรับจูนตัวแปรสำคัญใน ScaledObject (KEDA + HPA Behavior ใต้ท้อง)
+  - pollingInterval: 15–30 (ความถี่ในการยิงถาม Prometheus เป็นวินาที)
+  - cooldownPeriod: 60–300 (เวลาพักก่อนลดขนาดเมื่อเข้าโหมด 0/min)
+  - minReplicaCount: 1 / maxReplicaCount: 10
+  - advanced.horizontalPodAutoscalerConfig.behavior:
+      • ใส่ scaleUp.stabilizationWindowSeconds (30–60s) + velocity limit (1–2 pods/60s)
+      • ใส่ scaleDown.stabilizationWindowSeconds (60–120s vs 300s)
+      (ใช้ร่วมกับ KEDA ได้เต็มรูปแบบเพราะ KEDA คุม HPA ข้างใต้อีกที)
+
+5. การวัดผลเปรียบเทียบ (เอาไปใส่ตารางในเล่ม)
+--------------------------------------------------------------------
+เทียบ 3 รูปแบบภายใต้ Dataset Replay เดียวกัน (93 นาที):
+  1. Default HPA (Pod CPU 30%, cooldown 300s)
+  2. Tuned HPA (ContainerResource CPU + behavior scaleUp/scaleDown)
+  3. KEDA (Valid RPS + Entropy-Aware Scaling + Tuned behavior)
+
+ตัวชี้วัดที่เก็บ:
+  - Peak Pods & Total Pod-Minutes / Pod-Hours (แปลงเป็น USD/เดือน)
+  - Benign Availability % (200/401 ไม่โดน 429/5xx)
+  - Attacker Blocked % (403)
+  - Response Latency (Avg / P95)

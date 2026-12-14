@@ -2,6 +2,14 @@ spec:
   template:
     spec:
       containers:
+      - name: nginx
+        resources:
+          requests:
+            cpu: 30m
+            memory: 48Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
       - name: envoy-sidecar
         image: envoyproxy/envoy:v1.29-latest
         args: ["-c", "/etc/envoy/envoy.yaml"]
@@ -10,8 +18,8 @@ spec:
           name: envoy-https
         resources:
           requests:
-            cpu: 50m
-            memory: 32Mi
+            cpu: 20m
+            memory: 24Mi
           limits:
             cpu: 200m
             memory: 64Mi

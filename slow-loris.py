@@ -6,7 +6,7 @@ from locust import User, constant, task
 
 
 class SlowlorisAttacker(User):
-    wait_time = constant(0.05)
+    wait_time = constant(1)
 
     def _create_connection(self, target_host, target_port):
         """Create a TLS connection to the target."""

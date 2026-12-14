@@ -2,6 +2,7 @@
 node_modules/
 __pycache__/
 *.pyc
+pdf_files/
 
 # Datasets
 entropy-detector/Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv
